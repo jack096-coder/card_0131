@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>答案卡精準校正系統 (V3-抗歪斜增強版)</title>
+    <script async src="https://docs.opencv.org/4.5.2/opencv.js" onload="onOpenCvReady();" type="text/javascript"></script>
+    <style>
+        body { font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 20px; background-color: #f0f2f5; color: #333; }
+        .container { max-width: 1000px; margin: 0 auto; background: white; padding: 30px; border-radius: 15px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); }
+        h2 { text-align: center; color: #2c3e50; margin-bottom: 25px; }
+        .upload-section { display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 25px; padding: 25px; background: #eef2f7; border-radius: 12px; border: 2px dashed #cbd5e0; }
+        .upload-group { flex: 1; min-width: 250px; }
+        .upload-group label { display: block; margin-bottom: 10px; font-weight: 600; color: #4a5568; }
+        input[type="file"] { display: block; width: 100%; padding: 10px; background: white; border: 1px solid #d1d5db; border-radius: 6px; cursor: pointer; }
+        .status { padding: 15px; margin: 15px 0; font-weight: 500; border-radius: 8px; text-align: center; font-size: 1.1rem; transition: all 0.3s ease; }
+        .loading { background: #fffbea; color: #975a16; border: 1px solid #fce96a; }
+        .ready { background: #e6fffa; color: #2c7a7b; border: 1px solid #81e6d9; }
+        .error { background: #fed7d7; color: #c53030; border: 1px solid #feb2b2; }
+        canvas { max-width: 100%; height: auto; border: 2px solid #e2e8f0; margin-top: 20px; display: none; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); }
+        #outputCanvas { display: block; margin: 20px auto; }
+        .btn-container { text-align: center; margin-top: 25px; }
+        .btn-download { display: inline-block; padding: 12px 30px; background: #3182ce; color: white; text-decoration: none; border-radius: 30px; font-weight: 600; box-shadow: 0 4px 14px 0 rgba(49, 130, 206, 0.39); transition: all 0.2s ease-in-out; display: none; }
+        .btn-download:hover { background: #2c5282; transform: translateY(-2px); box-shadow: 0 6px 20px rgba(49, 130, 206, 0.5); }
+        #previewTitle { text-align: center; color: #2d3748; margin-top: 30px; display: none; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>答案卡精準校正與標註 (V3)</h2>
+    
+    <div id="cvStatus" class="status loading">🚀 正在初始化 OpenCV.js 視覺引擎，請稍候...</div>
+    <div id="processStatus" class="status" style="display:none;"></div>
+
+    <div class="upload-section">
+        <div class="upload-group">
+            <label for="jsonInput">1. 匯入空白卡 JSON 配置檔</label>
+            <input type="file" id="jsonInput" accept=".json">
+        </div>
+        <div class="upload-group">
+            <label for="imageInput">2. 讀入待測答案卡影像 (支援歪斜)</label>
+            <input type="file" id="imageInput" accept="image/png, image/jpeg">
+        </div>
+    </div>
+
+    <div class="btn-container">
+        <a id="downloadLink" class="btn-download">💾 下載校正後的 JPEG 檔</a>
+    </div>
+    
+    <h3 id="previewTitle">校正結果預覽</h3>
+    <canvas id="outputCanvas"></canvas>
+    <canvas id="tempCanvas"></canvas>
+</div>
+
+<script>
+    // 全域變數設定
+    let configData = null;
+    let originalFileName = "";
+    let isCvReady = false;
+
+    // OpenCV 載入完成後的 callback
+    function onOpenCvReady() {
+        isCvReady = true;
+        const status = document.getElementById('cvStatus');
+        status.innerText = "✅ OpenCV.js 引擎就緒。請依序上傳 JSON 配置檔與答案卡影像。";
+        status.className = "status ready";
+    }
+
+    // 錯誤處理 helper
+    function showError(message) {
+        const status = document.getElementById('processStatus');
+        status.innerText = "❌ 錯誤：" + message;
+        status.className = "status error";
+        status.style.display = "block";
+        document.getElementById('imageInput').value = ''; // 清空輸入以便重試
+    }
+
+    // 監聽 JSON 檔案上傳
+    document.getElementById('jsonInput').addEventListener('change', function(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            try {
+                configData = JSON.parse(event.target.result);
+                document.getElementById('cvStatus').innerText = "✅ JSON 配置檔已載入。請上傳影像。";
+            } catch (err) {
+                showError("JSON 格式錯誤，請確認檔案內容。");
+            }
+        };
+        reader.readAsText(file);
+    });
+
+    // 監聽影像檔案上傳
+    document.getElementById('imageInput').addEventListener('change', function(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        if (!isCvReady) { showError("OpenCV 尚未載入完成，請稍後再試。"); return; }
+        if (!configData) { showError("請先上傳 JSON 配置檔！"); return; }
+        
+        // 取得不含副檔名的檔名
+        originalFileName = file.name.replace(/\.[^/.]+$/, "");
+        processImage(file);
+    });
+
+    // 核心影像處理函式
+    async function processImage(file) {
+        const status = document.getElementById('processStatus');
+        status.style.display = "block";
+        status.innerText = "🔍 正在進行抗歪斜特徵偵測與空間轉換...";
+        status.className = "status loading";
+        document.getElementById('downloadLink').style.display = "none";
+        document.getElementById('previewTitle').style.display = "none";
+
+        const img = new Image();
+        img.src = URL.createObjectURL(file);
+        img.onload = () => {
+            try {
+                const canvas = document.getElementById('tempCanvas');
+                const ctx = canvas.getContext('2d');
+                // 限制處理解析度以提升效能 (長邊最多 2000px)
+                const maxDim = 2000;
+                let scale = 1;
+                if (img.width > maxDim || img.height > maxDim) {
+                     scale = Math.min(maxDim / img.width, maxDim / img.height);
+                }
+                canvas.width = img.width * scale;
+                canvas.height = img.height * scale;
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+                // --- OpenCV 處理開始 ---
+                let src = cv.imread(canvas);
+                let gray = new cv.Mat();
+                // 轉灰階
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                
+                // 二值化 (Thresholding) - 將黑色區塊分離出來
+                // 使用固定閾值 100，並反轉 (THRESH_BINARY_INV) 讓黑色變成白色前景
+                cv.threshold(gray, gray, 100, 255, cv.THRESH_BINARY_INV);
+
+                // 尋找輪廓
+                let contours = new cv.MatVector();
+                let hierarchy = new cv.Mat();
+                cv.findContours(gray, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+                let foundPoints = [];
+                // 遍歷所有找到的輪廓
+                for (let i = 0; i < contours.size(); ++i) {
+                    let cnt = contours.get(i);
+                    
+                    // --- 關鍵修正：使用 minAreaRect 處理旋轉 ---
+                    // minAreaRect 會算出包圍輪廓的最小「旋轉」矩形
+                    let rotatedRect = cv.minAreaRect(cnt);
+                    
+                    let width = rotatedRect.size.width;
+                    let height = rotatedRect.size.height;
+                    let area = width * height;
+
+                    // 計算長寬比 (始終小於等於 1)
+                    let aspectRatio = (width < height) ? width / height : height / width;
+
+                    // 篩選條件：
+                    // 1. 面積足夠大 (濾除雜訊點，數值依縮放後的圖片大小調整)
+                    // 2. 長寬比接近 1.0 (即接近正方形)
+                    // 3. 這裡使用 0.75 作為寬鬆的判定標準，以適應掃描變形
+                    if (area > 150 && aspectRatio > 0.75) {
+                        foundPoints.push(rotatedRect.center);
+                    }
+                }
+
+                // 檢查是否找到足夠的點
+                if (foundPoints.length < 4) {
+                    throw new Error(`只偵測到 ${foundPoints.length} 個定位點，需要 4 個。請確保影像清晰且黑塊無遮擋。`);
+                }
+
+                // 如果找到多於 4 個，這裡簡化處理，假設最大的四個就是目標 (實際應用可能需要更複雜的排序)
+                // 在此案例中，通常定位點是最大的獨立黑塊。
+                // 這裡我們依賴後續的位置排序來過濾。
+
+                // --- 排序四個角落 ---
+                // 1. 先依 Y 座標排序，分成上面兩點和下面兩點
+                foundPoints.sort((a, b) => a.y - b.y);
+                // 2. 再依 X 座標排序左右
+                let topPoints = foundPoints.slice(0, 2).sort((a, b) => a.x - b.x);
+                let bottomPoints = foundPoints.slice(foundPoints.length - 2).sort((a, b) => a.x - b.x);
+
+                // 來源點陣列 (順序：左上, 右上, 左下, 右下)
+                // 注意：要將座標還原回原始圖片的比例
+                let srcPointsArray = [
+                    topPoints[0].x / scale, topPoints[0].y / scale,
+                    topPoints[1].x / scale, topPoints[1].y / scale,
+                    bottomPoints[0].x / scale, bottomPoints[0].y / scale,
+                    bottomPoints[1].x / scale, bottomPoints[1].y / scale
+                ];
+
+                // --- 準備透視變換 ---
+                // 從 JSON 獲取目標標準座標
+                const getAnchor = (name) => configData.anchors.find(a => a.name.includes(name));
+                let dstPointsArray = [
+                    getAnchor("左上").x, getAnchor("左上").y,
+                    getAnchor("右上").x, getAnchor("右上").y,
+                    getAnchor("左下").x, getAnchor("左下").y,
+                    getAnchor("右下").x, getAnchor("右下").y
+                ];
+
+                // 建立變換矩陣
+                let srcMat = cv.matFromArray(4, 1, cv.CV_32FC2, srcPointsArray);
+                let dstMat = cv.matFromArray(4, 1, cv.CV_32FC2, dstPointsArray);
+                let M = cv.getPerspectiveTransform(srcMat, dstMat);
+
+                // 計算輸出畫布大小 (根據 JSON 定義的最大範圍)
+                let maxWidth = Math.max(...configData.anchors.map(a => a.x + a.width)) + 200;
+                let maxHeight = Math.max(...configData.anchors.map(a => a.y + a.height)) + 200;
+                
+                // 執行透視變換 (校正影像)
+                // 需要重新讀取原圖以獲得最高畫質進行轉換
+                canvas.width = img.width;
+                canvas.height = img.height;
+                ctx.drawImage(img, 0, 0);
+                let srcFull = cv.imread(canvas);
+                let dst = new cv.Mat();
+                cv.warpPerspective(srcFull, dst, M, new cv.Size(maxWidth, maxHeight), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
+
+                // 顯示結果
+                cv.imshow('outputCanvas', dst);
+                
+                // 繪製紅框標註
+                drawOverlays();
+                
+                // 準備下載連結
+                prepareDownload();
+
+                status.innerText = "✅ 校正成功！影像已完美對齊標準模板。";
+                status.className = "status ready";
+                document.getElementById('previewTitle').style.display = "block";
+
+                // 清理記憶體
+                src.delete(); gray.delete(); contours.delete(); hierarchy.delete();
+                srcMat.delete(); dstMat.delete(); M.delete(); dst.delete(); srcFull.delete();
+
+            } catch (err) {
+                showError(err.message);
+                console.error(err);
+            }
+        };
+        img.onerror = () => showError("影像載入失敗，請檢查檔案格式。");
+    }
+
+    // 繪製標註圖層
+    function drawOverlays() {
+        const outCanvas = document.getElementById('outputCanvas');
+        const ctx = outCanvas.getContext('2d');
+        ctx.strokeStyle = "red";
+        ctx.lineWidth = 3;
+
+        // 畫定位方框 (修正為圍繞中心點)
+        configData.anchors.forEach(a => {
+            ctx.strokeRect(a.x - a.width/2, a.y - a.height/2, a.width, a.height);
+        });
+
+        // 畫圓形泡泡
+        const drawBubble = (b) => {
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.radius, 0, 2 * Math.PI);
+            ctx.stroke();
+        };
+        configData.basic_info.forEach(drawBubble);
+        configData.questions.forEach(drawBubble);
+    }
+
+    // 準備下載按鈕
+    function prepareDownload() {
+        const outCanvas = document.getElementById('outputCanvas');
+        const link = document.getElementById('downloadLink');
+        // 輸出高品質 JPEG
+        link.href = outCanvas.toDataURL("image/jpeg", 0.98);
+        link.download = `${originalFileName}(校正).jpeg`;
+        link.style.display = "inline-block";
+    }
+</script>
+</body>
+</html>
